@@ -23,6 +23,8 @@ export default function TerminalScreen() {
   const deleteRepeatIntervalRef = useRef(null);
   const suppressNextDeleteTapRef = useRef(false);
   const preferredConsoleRef = useRef('');
+  const autoSwitchingConsoleRef = useRef('');
+  const connectedConsoleRef = useRef('');
   const [connected, setConnected] = useState(false);
   const [showExtraKeys, setShowExtraKeys] = useState(true);
   const [showCommandModal, setShowCommandModal] = useState(false);
@@ -654,10 +656,15 @@ export default function TerminalScreen() {
         setConnected(true);
         setConnectionError(false);
         if (data.tmux) {
+          connectedConsoleRef.current = data.tmux;
           const preferredConsole = preferredConsoleRef.current;
           if (preferredConsole && preferredConsole !== data.tmux) {
+            autoSwitchingConsoleRef.current = preferredConsole;
+            setActiveConsole(data.tmux);
+            AsyncStorage.setItem('activeConsole', data.tmux);
             sendToTerminal({ type: 'tmux_ctrl', action: 'switch_session', session: preferredConsole });
           } else {
+            autoSwitchingConsoleRef.current = '';
             setActiveConsole(data.tmux);
             AsyncStorage.setItem('activeConsole', data.tmux);
           }
@@ -679,10 +686,24 @@ export default function TerminalScreen() {
         }
       } else if (data.type === 'session_switched') {
         if (data.success) {
+          autoSwitchingConsoleRef.current = '';
           preferredConsoleRef.current = data.session;
+          connectedConsoleRef.current = data.session;
           setActiveConsole(data.session);
           AsyncStorage.setItem('activeConsole', data.session);
         } else {
+          if (autoSwitchingConsoleRef.current && autoSwitchingConsoleRef.current === data.session) {
+            autoSwitchingConsoleRef.current = '';
+            preferredConsoleRef.current = connectedConsoleRef.current;
+            if (connectedConsoleRef.current) {
+              setActiveConsole(connectedConsoleRef.current);
+              AsyncStorage.setItem('activeConsole', connectedConsoleRef.current);
+            } else {
+              AsyncStorage.removeItem('activeConsole');
+            }
+            return;
+          }
+
           setTimeout(() => {
             Alert.alert('错误', `切换控制台失败: ${data.error}`);
           }, 100);

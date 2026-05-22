@@ -2,10 +2,10 @@ const { WebSocketServer } = require('ws');
 const { createServer } = require('http');
 const { v4: uuidv4 } = require('uuid');
 const fs = require('fs/promises');
-const { createReadStream, existsSync, copyFileSync, chmodSync, mkdirSync } = require('fs');
+const { createReadStream, existsSync, copyFileSync, chmodSync, mkdirSync, statSync, writeFileSync, unlinkSync } = require('fs');
 const path = require('path');
 const os = require('os');
-const { exec, execFile, spawn } = require('child_process');
+const { exec, execFile, spawn, spawnSync } = require('child_process');
 const util = require('util');
 const dotenv = require('dotenv');
 const sharp = require('sharp');
@@ -38,6 +38,55 @@ function readBoundedNumberEnv(name, defaultValue, min, max) {
     return defaultValue;
   }
   return Math.min(Math.max(value, min), max);
+}
+
+function expandConfiguredPath(value) {
+  let expanded = String(value || '').trim();
+
+  if (!expanded) {
+    return '';
+  }
+
+  if (expanded === '~') {
+    expanded = os.homedir();
+  } else if (expanded.startsWith(`~${path.sep}`) || expanded.startsWith('~/') || expanded.startsWith('~\\')) {
+    expanded = path.join(os.homedir(), expanded.slice(2));
+  }
+
+  expanded = expanded.replace(/%([^%]+)%/g, (_match, name) => process.env[name] || '');
+  expanded = expanded.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_match, name) => process.env[name] || '');
+
+  return path.resolve(expanded);
+}
+
+function isExistingDirectory(value) {
+  try {
+    return Boolean(value) && existsSync(value) && statSync(value).isDirectory();
+  } catch (_error) {
+    return false;
+  }
+}
+
+function resolveSessionWorkingDirectory(configuredPath) {
+  const candidates = [
+    { label: 'TMUX_SESSION_PATH', value: configuredPath },
+    { label: 'home directory', value: os.homedir() },
+    { label: 'server directory', value: SOURCE_DIR }
+  ];
+
+  for (const candidate of candidates) {
+    const resolved = expandConfiguredPath(candidate.value);
+    if (isExistingDirectory(resolved)) {
+      if (candidate.label !== 'TMUX_SESSION_PATH') {
+        console.warn(
+          `[WARN] TMUX_SESSION_PATH '${configuredPath}' is not an existing directory; using ${candidate.label}: ${resolved}`
+        );
+      }
+      return resolved;
+    }
+  }
+
+  return process.cwd();
 }
 
 function resolveNodePtySpawnHelper() {
@@ -79,7 +128,7 @@ const AUTH_TOKEN = process.env.WS_TOKEN || 'D6E0311D-0880-4D8C-8884-3B1AD1F93491
 const IS_WINDOWS = process.platform === 'win32';
 const TERMINAL_BACKEND = IS_WINDOWS ? 'windows-pty' : 'tmux';
 const TMUX_PATH = process.env.TMUX_PATH || '/opt/homebrew/bin/tmux';
-const TMUX_SESSION_PATH = process.env.TMUX_SESSION_PATH || os.homedir();
+const TMUX_SESSION_PATH = resolveSessionWorkingDirectory(process.env.TMUX_SESSION_PATH || os.homedir());
 const DEFAULT_TMUX_SESSION = process.env.TMUX_SESSION || 'mobile-dev';
 const SERVER_TMUX_SESSION = process.env.SERVER_TMUX_SESSION || 'firefly-server';
 const PROXY_ENABLE = process.env.PROXY_ENABLE === 'true';
@@ -123,6 +172,7 @@ const WINDOWS_SHELL_ARGS = process.env.WINDOWS_SHELL_ARGS
   : (/powershell(?:\.exe)?$/i.test(WINDOWS_SHELL) || /pwsh(?:\.exe)?$/i.test(WINDOWS_SHELL)
     ? ['-NoLogo']
     : []);
+let ffmpegFilterSupportCache = null;
 
 // macOS virtual keycodes for CGEventCreateKeyboardEvent
 const MAC_KEYCODE = {
@@ -203,6 +253,8 @@ let macMouseQueue = Promise.resolve();
 let macPendingMove = null;
 let macPendingMoveResolvers = [];
 let macMoveFlushTimer = null;
+let windowsMouseDaemon = null;
+let windowsMouseDaemonScriptPath = null;
 
 function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
@@ -735,6 +787,28 @@ async function commandExists(command) {
   }
 }
 
+function ffmpegSupportsFilter(filterName) {
+  if (!filterName) {
+    return false;
+  }
+
+  if (!ffmpegFilterSupportCache) {
+    const result = spawnSync(FFMPEG_PATH, ['-hide_banner', '-filters'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000
+    });
+    ffmpegFilterSupportCache = `${result.stdout || ''}\n${result.stderr || ''}`;
+
+    if (result.error) {
+      console.warn(`[WARN] Unable to inspect ffmpeg filters: ${result.error.message}`);
+    }
+  }
+
+  const escapedName = filterName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|\\s)${escapedName}\\s`, 'm').test(ffmpegFilterSupportCache);
+}
+
 function getScreenStreamFfmpegArgs() {
   const outputArgs = [
     '-an',
@@ -758,10 +832,18 @@ function getScreenStreamFfmpegArgs() {
     filters.push(`scale=${SCREEN_STREAM_WIDTH}:-2`);
   }
   filters.push('format=yuv420p');
-  if (SCREEN_STREAM_DROP_DUPLICATE_FRAMES) {
+  const dedupFilterName = SCREEN_STREAM_DEDUP_FILTER.split('=')[0].trim();
+  const canDropDuplicateFrames = SCREEN_STREAM_DROP_DUPLICATE_FRAMES && ffmpegSupportsFilter(dedupFilterName);
+
+  if (canDropDuplicateFrames) {
     filters.push(SCREEN_STREAM_DEDUP_FILTER);
     outputArgs.unshift('-fps_mode', 'vfr');
   } else {
+    if (SCREEN_STREAM_DROP_DUPLICATE_FRAMES) {
+      console.warn(
+        `[WARN] ffmpeg filter '${dedupFilterName}' is not available; disabling duplicate-frame drop for this stream.`
+      );
+    }
     outputArgs.unshift('-r', String(SCREEN_STREAM_FPS));
   }
 
@@ -1248,6 +1330,46 @@ JSON.stringify({
       }
     } catch (error) {
       console.error('[ERR] 获取 macOS 屏幕控制尺寸失败:', error.message);
+    }
+  }
+
+  if (IS_WINDOWS) {
+    try {
+      const { stdout } = await execWindowsPowerShell(`
+$ProgressPreference = 'SilentlyContinue'
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class FireflyScreenMetrics {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+}
+"@
+[FireflyScreenMetrics]::SetProcessDPIAware() | Out-Null
+[pscustomobject]@{
+  x = [FireflyScreenMetrics]::GetSystemMetrics(76)
+  y = [FireflyScreenMetrics]::GetSystemMetrics(77)
+  width = [FireflyScreenMetrics]::GetSystemMetrics(78)
+  height = [FireflyScreenMetrics]::GetSystemMetrics(79)
+} | ConvertTo-Json -Compress
+`, { timeout: 5000 });
+      const dataLine = stdout.trim().split(/\r?\n/).find((line) => line.trim().startsWith('{'));
+      const data = JSON.parse(dataLine || '{}');
+      if (data.width && data.height) {
+        console.log(
+          `[+] Windows screen control bounds: ${data.x || 0},${data.y || 0} ${data.width}x${data.height} (capture ${imageBounds?.width || '?'}x${imageBounds?.height || '?'})`
+        );
+        return {
+          x: Number(data.x) || 0,
+          y: Number(data.y) || 0,
+          width: Number(data.width),
+          height: Number(data.height),
+          pixelWidth: imageBounds?.width || Number(data.width),
+          pixelHeight: imageBounds?.height || Number(data.height)
+        };
+      }
+    } catch (error) {
+      console.error('[ERR] 获取 Windows 屏幕控制尺寸失败:', error.message);
     }
   }
 
@@ -1775,79 +1897,156 @@ async function execWindowsPowerShell(script, options = {}) {
   return execFileAsync(shell, args, { timeout: options.timeout || 3000, windowsHide: true });
 }
 
-function getWindowsMouseFlags(button) {
-  if (button === 'right') {
-    return { down: '0x0008', up: '0x0010' };
-  }
-  if (button === 'middle') {
-    return { down: '0x0020', up: '0x0040' };
-  }
-  return { down: '0x0002', up: '0x0004' };
-}
-
-async function performWindowsMouseAction({ action, x, y, button, dx = 0, dy = 0 }) {
-  const flags = getWindowsMouseFlags(button);
-  const roundedX = Math.round(x);
-  const roundedY = Math.round(y);
-  const roundedDx = Math.round(dx);
-  const roundedDy = Math.round(dy);
-  const script = `
+function getWindowsMouseDaemonScript() {
+  return `
+$ErrorActionPreference = 'Stop'
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
-public class NativeMouse {
+public class FireflyNativeMouse {
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
 }
 "@
+[FireflyNativeMouse]::SetProcessDPIAware() | Out-Null
+function Get-Number($mouseEvent, $name, $defaultValue) {
+  $value = $mouseEvent.PSObject.Properties[$name].Value
+  if ($null -eq $value) { return $defaultValue }
+  return [int][Math]::Round([double]$value)
+}
 function CurrentPoint {
-  $p = New-Object NativeMouse+POINT
-  [NativeMouse]::GetCursorPos([ref]$p) | Out-Null
+  $p = New-Object FireflyNativeMouse+POINT
+  [FireflyNativeMouse]::GetCursorPos([ref]$p) | Out-Null
   return $p
 }
-$action = ${windowsPowerShellQuote(action)}
-$x = ${roundedX}
-$y = ${roundedY}
-$dx = ${roundedDx}
-$dy = ${roundedDy}
-$down = [uint32]${flags.down}
-$up = [uint32]${flags.up}
-if ($action -eq 'move_relative') {
-  $p = CurrentPoint
-  [NativeMouse]::SetCursorPos($p.X + $dx, $p.Y + $dy) | Out-Null
-} elseif ($action -eq 'click_current') {
-  [NativeMouse]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
-  [NativeMouse]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
-} elseif ($action -eq 'down_current') {
-  [NativeMouse]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
-} elseif ($action -eq 'up_current') {
-  [NativeMouse]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
-} elseif ($action -eq 'move') {
-  [NativeMouse]::SetCursorPos($x, $y) | Out-Null
-} elseif ($action -eq 'down') {
-  [NativeMouse]::SetCursorPos($x, $y) | Out-Null
-  [NativeMouse]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
-} elseif ($action -eq 'up') {
-  [NativeMouse]::SetCursorPos($x, $y) | Out-Null
-  [NativeMouse]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
-} elseif ($action -eq 'click') {
-  [NativeMouse]::SetCursorPos($x, $y) | Out-Null
-  [NativeMouse]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
-  [NativeMouse]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
-} elseif ($action -eq 'scroll' -or $action -eq 'scroll_current') {
-  if ($action -eq 'scroll') { [NativeMouse]::SetCursorPos($x, $y) | Out-Null }
-  if ($dy -ne 0) { [NativeMouse]::mouse_event([uint32]0x0800, 0, 0, [int](-$dy), [UIntPtr]::Zero) }
-  if ($dx -ne 0) { [NativeMouse]::mouse_event([uint32]0x1000, 0, 0, [int]($dx), [UIntPtr]::Zero) }
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  try {
+    $mouseEvent = $line | ConvertFrom-Json
+    $action = [string]$mouseEvent.action
+    $button = [string]$mouseEvent.button
+    $x = Get-Number $mouseEvent 'x' 0
+    $y = Get-Number $mouseEvent 'y' 0
+    $dx = Get-Number $mouseEvent 'dx' 0
+    $dy = Get-Number $mouseEvent 'dy' 0
+    if ($button -eq 'right') {
+      $down = [uint32]0x0008
+      $up = [uint32]0x0010
+    } elseif ($button -eq 'middle') {
+      $down = [uint32]0x0020
+      $up = [uint32]0x0040
+    } else {
+      $down = [uint32]0x0002
+      $up = [uint32]0x0004
+    }
+
+    if ($action -eq 'move_relative') {
+      $p = CurrentPoint
+      [FireflyNativeMouse]::SetCursorPos($p.X + $dx, $p.Y + $dy) | Out-Null
+    } elseif ($action -eq 'click_current') {
+      [FireflyNativeMouse]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+      [FireflyNativeMouse]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($action -eq 'down_current') {
+      [FireflyNativeMouse]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($action -eq 'up_current') {
+      [FireflyNativeMouse]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($action -eq 'move') {
+      [FireflyNativeMouse]::SetCursorPos($x, $y) | Out-Null
+    } elseif ($action -eq 'down') {
+      [FireflyNativeMouse]::SetCursorPos($x, $y) | Out-Null
+      [FireflyNativeMouse]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($action -eq 'up') {
+      [FireflyNativeMouse]::SetCursorPos($x, $y) | Out-Null
+      [FireflyNativeMouse]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($action -eq 'click') {
+      [FireflyNativeMouse]::SetCursorPos($x, $y) | Out-Null
+      [FireflyNativeMouse]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+      [FireflyNativeMouse]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+    } elseif ($action -eq 'scroll' -or $action -eq 'scroll_current') {
+      if ($action -eq 'scroll') { [FireflyNativeMouse]::SetCursorPos($x, $y) | Out-Null }
+      if ($dy -ne 0) { [FireflyNativeMouse]::mouse_event([uint32]0x0800, 0, 0, [int](-$dy), [UIntPtr]::Zero) }
+      if ($dx -ne 0) { [FireflyNativeMouse]::mouse_event([uint32]0x1000, 0, 0, [int]($dx), [UIntPtr]::Zero) }
+    }
+  } catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+  }
 }
 `;
+}
 
+function ensureWindowsMouseDaemon() {
+  if (windowsMouseDaemon && !windowsMouseDaemon.killed && windowsMouseDaemon.stdin?.writable) {
+    return windowsMouseDaemon;
+  }
+
+  const shell = getWindowsPowerShellCommand();
+  windowsMouseDaemonScriptPath = path.join(TMP_DIR, `firefly-windows-mouse-${process.pid}.ps1`);
+  writeFileSync(windowsMouseDaemonScriptPath, getWindowsMouseDaemonScript(), 'utf8');
+  windowsMouseDaemon = spawn(shell, [
+    '-NoProfile',
+    '-OutputFormat', 'Text',
+    '-ExecutionPolicy', 'Bypass',
+    '-File', windowsMouseDaemonScriptPath
+  ], {
+    stdio: ['pipe', 'ignore', 'pipe'],
+    windowsHide: true
+  });
+
+  windowsMouseDaemon.stderr.on('data', (chunk) => {
+    const message = chunk.toString('utf8').trim();
+    if (message) {
+      console.error('[ERR] Windows 鼠标控制进程:', message);
+    }
+  });
+
+  windowsMouseDaemon.on('exit', (code, signal) => {
+    console.warn(`[WARN] Windows mouse control daemon exited: code=${code} signal=${signal}`);
+    windowsMouseDaemon = null;
+  });
+
+  return windowsMouseDaemon;
+}
+
+process.once('exit', () => {
+  windowsMouseDaemon?.kill?.();
+  if (windowsMouseDaemonScriptPath) {
+    try {
+      unlinkSync(windowsMouseDaemonScriptPath);
+    } catch (_error) {}
+  }
+});
+
+function sendWindowsMouseDaemonAction(event) {
+  const daemon = ensureWindowsMouseDaemon();
+  if (!daemon.stdin?.writable) {
+    throw new Error('Windows 鼠标控制进程不可写');
+  }
+
+  if (event.action === 'move_relative' && daemon.stdin.writableLength > 64 * 1024) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve, reject) => {
+    daemon.stdin.write(`${JSON.stringify(event)}\n`, (error) => {
+      if (error) {
+        reject(error);
+      } else {
+        resolve();
+      }
+    });
+  });
+}
+
+async function performWindowsMouseAction({ action, x, y, button, dx = 0, dy = 0 }) {
   try {
-    await execWindowsPowerShell(script);
+    await sendWindowsMouseDaemonAction({ action, x, y, button, dx, dy });
   } catch (error) {
-    const detail = error.stderr || error.stdout || error.message;
-    throw new Error(`Windows 鼠标控制失败: ${detail}`);
+    windowsMouseDaemon?.kill?.();
+    windowsMouseDaemon = null;
+    throw new Error(`Windows 鼠标控制失败: ${error.message}`);
   }
 }
 
@@ -1873,6 +2072,7 @@ function getWindowsSendKeyName(key) {
     end: '{END}',
     pageup: '{PGUP}',
     pagedown: '{PGDN}',
+    capslock: '{CAPSLOCK}',
     f1: '{F1}',
     f2: '{F2}',
     f3: '{F3}',
@@ -1888,6 +2088,92 @@ function getWindowsSendKeyName(key) {
   };
   const normalized = String(key || '').toLowerCase();
   return map[normalized] || escapeWindowsSendKeysText(key);
+}
+
+function getWindowsVirtualKeyCode(key) {
+  const normalized = String(key || '').toLowerCase();
+  const map = {
+    shift: 0x10,
+    ctrl: 0x11,
+    control: 0x11,
+    alt: 0x12,
+    cmd: 0x5b,
+    meta: 0x5b,
+    capslock: 0x14,
+    escape: 0x1b,
+    esc: 0x1b,
+    tab: 0x09,
+    enter: 0x0d,
+    space: 0x20,
+    backspace: 0x08,
+    delete: 0x2e,
+    up: 0x26,
+    down: 0x28,
+    left: 0x25,
+    right: 0x27,
+    insert: 0x2d,
+    home: 0x24,
+    end: 0x23,
+    pageup: 0x21,
+    pagedown: 0x22,
+    f1: 0x70,
+    f2: 0x71,
+    f3: 0x72,
+    f4: 0x73,
+    f5: 0x74,
+    f6: 0x75,
+    f7: 0x76,
+    f8: 0x77,
+    f9: 0x78,
+    f10: 0x79,
+    f11: 0x7a,
+    f12: 0x7b
+  };
+
+  if (map[normalized]) {
+    return map[normalized];
+  }
+
+  if (/^[a-z]$/.test(normalized)) {
+    return normalized.toUpperCase().charCodeAt(0);
+  }
+
+  if (/^[0-9]$/.test(normalized)) {
+    return normalized.charCodeAt(0);
+  }
+
+  return null;
+}
+
+async function performWindowsPhysicalKeyPress(key, modifiers = []) {
+  const keyCode = getWindowsVirtualKeyCode(key);
+  if (!keyCode) {
+    return false;
+  }
+
+  const modifierCodes = normalizeKeyboardModifiers(modifiers)
+    .map((modifier) => getWindowsVirtualKeyCode(modifier))
+    .filter(Boolean);
+  const codes = [...modifierCodes, keyCode];
+  const script = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class FireflyNativeKeyboard {
+  [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+}
+"@
+$codes = @(${codes.map((code) => `[byte]0x${code.toString(16).padStart(2, '0')}`).join(',')})
+foreach ($code in $codes) {
+  [FireflyNativeKeyboard]::keybd_event($code, 0, 0, [UIntPtr]::Zero)
+}
+Start-Sleep -Milliseconds 35
+for ($i = $codes.Length - 1; $i -ge 0; $i--) {
+  [FireflyNativeKeyboard]::keybd_event($codes[$i], 0, 0x0002, [UIntPtr]::Zero)
+}
+`;
+  await execWindowsPowerShell(script);
+  return true;
 }
 
 function getWindowsSendKeysModifierPrefix(modifiers = []) {
@@ -1914,6 +2200,16 @@ $ws.SendKeys('^v')
   }
 
   if (action !== 'key_press') {
+    return;
+  }
+
+  const normalizedKey = String(key || '').toLowerCase();
+  const normalizedModifiers = normalizeKeyboardModifiers(modifiers);
+  const shouldUsePhysicalKey =
+    ['shift', 'ctrl', 'control', 'alt', 'cmd', 'meta', 'capslock'].includes(normalizedKey) ||
+    normalizedModifiers.length > 0;
+
+  if (shouldUsePhysicalKey && await performWindowsPhysicalKeyPress(normalizedKey, normalizedModifiers)) {
     return;
   }
 
@@ -2287,6 +2583,7 @@ function getScreenPage(token) {
       e.preventDefault();
       const specialKeys = {
         Escape: 'escape', Tab: 'tab', Enter: 'enter', Backspace: 'backspace', Delete: 'delete',
+        Shift: 'shift', Control: 'ctrl', Alt: 'alt', Meta: 'cmd',
         ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
         F1:'f1', F2:'f2', F3:'f3', F4:'f4', F5:'f5', F6:'f6', F7:'f7', F8:'f8', F9:'f9', F10:'f10', F11:'f11', F12:'f12',
         Insert:'insert', Home:'home', End:'end', PageUp:'pageup', PageDown:'pagedown'
@@ -2298,6 +2595,7 @@ function getScreenPage(token) {
       if (!key) return;
       const mods = [];
       if (e.ctrlKey) mods.push('ctrl');
+      if (e.shiftKey && key !== 'shift') mods.push('shift');
       if (e.altKey) mods.push('alt');
       if (e.metaKey) mods.push('cmd');
       sendKeyboard({ action: 'key_press', key, modifiers: mods });

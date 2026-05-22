@@ -76,6 +76,8 @@ const TmuxManager = require('./lib/tmux-manager');
 
 const PORT = Number(process.env.PORT || 8080);
 const AUTH_TOKEN = process.env.WS_TOKEN || 'D6E0311D-0880-4D8C-8884-3B1AD1F93491';
+const IS_WINDOWS = process.platform === 'win32';
+const TERMINAL_BACKEND = IS_WINDOWS ? 'windows-pty' : 'tmux';
 const TMUX_PATH = process.env.TMUX_PATH || '/opt/homebrew/bin/tmux';
 const TMUX_SESSION_PATH = process.env.TMUX_SESSION_PATH || os.homedir();
 const DEFAULT_TMUX_SESSION = process.env.TMUX_SESSION || 'mobile-dev';
@@ -115,6 +117,12 @@ const SCREEN_STREAM_MAX_BUFFERED_BYTES = Math.min(
   16 * 1024 * 1024
 );
 const SCREEN_STREAM_INPUT = process.env.SCREEN_STREAM_INPUT || (process.platform === 'darwin' ? 'Capture screen 0:none' : ':0.0');
+const WINDOWS_SHELL = process.env.WINDOWS_SHELL || process.env.ComSpec || 'powershell.exe';
+const WINDOWS_SHELL_ARGS = process.env.WINDOWS_SHELL_ARGS
+  ? process.env.WINDOWS_SHELL_ARGS.split(/\s+/).filter(Boolean)
+  : (/powershell(?:\.exe)?$/i.test(WINDOWS_SHELL) || /pwsh(?:\.exe)?$/i.test(WINDOWS_SHELL)
+    ? ['-NoLogo']
+    : []);
 
 // macOS virtual keycodes for CGEventCreateKeyboardEvent
 const MAC_KEYCODE = {
@@ -188,6 +196,7 @@ const CLAUDE_ACTION_MAP = {
 };
 
 const sessions = new Map();
+const windowsTerminalSessions = new Map();
 let lastScreenImageBounds = null;
 let lastScreenControlBounds = null;
 let macMouseQueue = Promise.resolve();
@@ -197,6 +206,10 @@ let macMoveFlushTimer = null;
 
 function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+function windowsPowerShellQuote(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
 }
 
 function getRequestUrl(req) {
@@ -270,6 +283,10 @@ function resolvePublicAsset(pathname) {
 }
 
 async function runTmux(args) {
+  if (IS_WINDOWS) {
+    throw new Error('tmux is not available on Windows');
+  }
+
   return execAsync(`${TMUX_PATH} ${args}`);
 }
 
@@ -285,6 +302,10 @@ function isReservedTmuxSession(sessionName) {
 }
 
 async function listTmuxSessions() {
+  if (IS_WINDOWS) {
+    return listWindowsTerminalSessions();
+  }
+
   try {
     const { stdout } = await runTmux(`list-sessions -F '#{session_name}|#{session_windows}|#{session_attached}'`);
     return stdout
@@ -310,6 +331,10 @@ async function tmuxSessionExists(sessionName) {
     return false;
   }
 
+  if (IS_WINDOWS) {
+    return windowsTerminalSessions.has(sessionName);
+  }
+
   try {
     await runTmux(`has-session -t ${shellQuote(sessionName)}`);
     return true;
@@ -320,6 +345,11 @@ async function tmuxSessionExists(sessionName) {
 
 async function resolveInitialTmuxSession(requestedSessionName) {
   const requested = normalizeSessionName(requestedSessionName);
+
+  if (IS_WINDOWS && requested) {
+    ensureWindowsTerminalSession(requested);
+    return requested;
+  }
 
   if (await tmuxSessionExists(requested)) {
     return requested;
@@ -348,7 +378,117 @@ async function getFallbackSessionName(excludedSessionName) {
   return sessionsList.find((item) => item.name !== excludedSessionName)?.name || '';
 }
 
+function listWindowsTerminalSessions() {
+  return Array.from(windowsTerminalSessions.values()).map((entry) => ({
+    name: entry.name,
+    windows: 1,
+    attached: entry.clients.size,
+    backend: TERMINAL_BACKEND,
+    pid: entry.pty.pid
+  }));
+}
+
+function getWindowsShellDisplayName() {
+  return path.basename(WINDOWS_SHELL || 'shell');
+}
+
+function ensureWindowsTerminalSession(sessionName, cols = 120, rows = 35) {
+  const normalizedName = normalizeSessionName(sessionName) || DEFAULT_TMUX_SESSION;
+  const existing = windowsTerminalSessions.get(normalizedName);
+
+  if (existing) {
+    try {
+      existing.pty.resize(cols, rows);
+    } catch (_error) {
+      // Resize is best effort; the PTY remains usable without it.
+    }
+    return existing;
+  }
+
+  const env = {
+    ...process.env,
+    TERM: process.env.TERM || 'xterm-256color',
+    COLORTERM: process.env.COLORTERM || 'truecolor'
+  };
+
+  const terminalPty = pty.spawn(WINDOWS_SHELL, WINDOWS_SHELL_ARGS, {
+    name: 'xterm-256color',
+    cols,
+    rows,
+    cwd: TMUX_SESSION_PATH,
+    env,
+    encoding: null
+  });
+
+  const entry = {
+    name: normalizedName,
+    pty: terminalPty,
+    clients: new Set(),
+    createdAt: Date.now()
+  };
+
+  terminalPty.__fireflyShared = true;
+  windowsTerminalSessions.set(normalizedName, entry);
+
+  terminalPty.onExit(({ exitCode }) => {
+    windowsTerminalSessions.delete(normalizedName);
+    console.log(`[!] Windows terminal session '${normalizedName}' exited: ${exitCode}`);
+    for (const clientSession of entry.clients) {
+      if (!clientSession.closed && clientSession.ws.readyState === 1) {
+        clientSession.ws.close();
+      }
+    }
+    entry.clients.clear();
+  });
+
+  console.log(`[+] Created Windows terminal session '${normalizedName}' with ${getWindowsShellDisplayName()}`);
+  return entry;
+}
+
+function releaseSharedPtySession(session) {
+  if (!session?.pty?.__fireflyShared) {
+    return;
+  }
+
+  session.ptyDataDisposable?.dispose?.();
+  session.ptyExitDisposable?.dispose?.();
+  session.ptyDataDisposable = null;
+  session.ptyExitDisposable = null;
+
+  const entry = windowsTerminalSessions.get(session.previousTmuxSession || session.tmuxSession);
+  entry?.clients.delete(session);
+  delete session.previousTmuxSession;
+}
+
+function killWindowsTerminalSession(sessionName) {
+  const entry = windowsTerminalSessions.get(sessionName);
+  if (!entry) {
+    return;
+  }
+
+  windowsTerminalSessions.delete(sessionName);
+  for (const clientSession of entry.clients) {
+    clientSession.ptyDataDisposable?.dispose?.();
+    clientSession.ptyExitDisposable?.dispose?.();
+    clientSession.ptyDataDisposable = null;
+    clientSession.ptyExitDisposable = null;
+  }
+  entry.clients.clear();
+
+  try {
+    entry.pty.kill();
+  } catch (_error) {
+    // PTY may already be gone.
+  }
+}
+
 async function ensureTmuxSession() {
+  if (IS_WINDOWS) {
+    ensureWindowsTerminalSession(currentTmuxSession);
+    console.log(`✅ Windows terminal session '${currentTmuxSession}' is ready at ${TMUX_SESSION_PATH}`);
+    return;
+  }
+
   try {
     await runTmux(`has-session -t ${shellQuote(currentTmuxSession)}`);
     console.log(`✅ tmux session '${currentTmuxSession}' already exists`);
@@ -378,6 +518,11 @@ async function ensureTmuxSession() {
 }
 
 async function createTmuxSession(sessionName) {
+  if (IS_WINDOWS) {
+    ensureWindowsTerminalSession(sessionName);
+    return;
+  }
+
   await execAsync(
     `LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8 ${TMUX_PATH} new-session -d -s ${shellQuote(
       sessionName
@@ -387,6 +532,10 @@ async function createTmuxSession(sessionName) {
 }
 
 async function applyTmuxStatusSpacing(sessionName) {
+  if (IS_WINDOWS) {
+    return;
+  }
+
   const blankStatusLine = '#[bg=default,fg=default] ';
 
   await runTmux(`set-option -t ${shellQuote(sessionName)} status-style ${shellQuote('bg=default,fg=default')}`);
@@ -404,6 +553,10 @@ async function applyTmuxStatusSpacing(sessionName) {
 }
 
 function createAttachedPty(sessionName, cols = 120, rows = 35) {
+  if (IS_WINDOWS) {
+    return ensureWindowsTerminalSession(sessionName, cols, rows).pty;
+  }
+
   return pty.spawn(
     '/bin/bash',
     ['-lc', `LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8 ${TMUX_PATH} attach -t ${shellQuote(sessionName)}`],
@@ -443,10 +596,20 @@ function safeSend(session, data, options) {
 }
 
 function bindPty(session, ptyProcess) {
+  session.ptyDataDisposable?.dispose?.();
+  session.ptyExitDisposable?.dispose?.();
+  session.ptyDataDisposable = null;
+  session.ptyExitDisposable = null;
+
   session.ptyGeneration += 1;
   const generation = session.ptyGeneration;
 
   session.pty = ptyProcess;
+
+  if (ptyProcess.__fireflyShared) {
+    const entry = windowsTerminalSessions.get(session.tmuxSession);
+    entry?.clients.add(session);
+  }
 
   if (session.tui) {
     session.tui.pty = ptyProcess;
@@ -455,13 +618,17 @@ function bindPty(session, ptyProcess) {
     session.tui = new TUIParser(session.ws, ptyProcess);
   }
 
-  ptyProcess.onData((data) => {
+  session.ptyDataDisposable = ptyProcess.onData((data) => {
     const text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
     session.tui.feed(text);
     safeSend(session, data, Buffer.isBuffer(data) ? { binary: true } : undefined);
   });
 
-  ptyProcess.onExit(({ exitCode }) => {
+  if (ptyProcess.__fireflyShared) {
+    return;
+  }
+
+  session.ptyExitDisposable = ptyProcess.onExit(({ exitCode }) => {
     if (session.closed || session.isReplacingPty || generation !== session.ptyGeneration) {
       return;
     }
@@ -486,7 +653,13 @@ function closeSession(sessionId) {
   sessions.delete(sessionId);
 
   try {
-    session.pty?.kill();
+    if (session.pty?.__fireflyShared) {
+      releaseSharedPtySession(session);
+    } else {
+      session.ptyDataDisposable?.dispose?.();
+      session.ptyExitDisposable?.dispose?.();
+      session.pty?.kill();
+    }
   } catch (_error) {
     // PTY may already be closed.
   }
@@ -494,6 +667,7 @@ function closeSession(sessionId) {
 
 async function replaceSessionAttachment(session, nextSessionName) {
   const previousPty = session.pty;
+  const previousTmuxSession = session.tmuxSession;
 
   session.tmuxSession = nextSessionName;
   session.tmuxMgr.session = nextSessionName;
@@ -502,7 +676,14 @@ async function replaceSessionAttachment(session, nextSessionName) {
   try {
     if (previousPty) {
       try {
-        previousPty.kill();
+        if (previousPty.__fireflyShared) {
+          session.previousTmuxSession = previousTmuxSession;
+          releaseSharedPtySession(session);
+        } else {
+          session.ptyDataDisposable?.dispose?.();
+          session.ptyExitDisposable?.dispose?.();
+          previousPty.kill();
+        }
       } catch (_error) {
         // Old PTY may already be gone.
       }
@@ -540,7 +721,14 @@ async function sendDirectoryList(ws, dirPath) {
 
 async function commandExists(command) {
   try {
-    await execAsync(`command -v ${shellQuote(command)}`);
+    if (IS_WINDOWS) {
+      if (command.includes('\\') || command.includes('/') || path.isAbsolute(command)) {
+        return existsSync(command);
+      }
+      await execFileAsync('where.exe', [command]);
+    } else {
+      await execAsync(`command -v ${shellQuote(command)}`);
+    }
     return true;
   } catch (_error) {
     return false;
@@ -605,6 +793,21 @@ function getScreenStreamFfmpegArgs() {
       '-draw_mouse', '1',
       '-framerate', String(SCREEN_STREAM_FPS),
       '-i', linuxInput,
+      '-vf', filters.join(','),
+      ...outputArgs
+    ];
+  }
+
+  if (IS_WINDOWS) {
+    return [
+      '-hide_banner',
+      '-loglevel', 'warning',
+      '-fflags', 'nobuffer',
+      '-flags', 'low_delay',
+      '-f', 'gdigrab',
+      '-draw_mouse', '1',
+      '-framerate', String(SCREEN_STREAM_FPS),
+      '-i', process.env.SCREEN_STREAM_INPUT || 'desktop',
       '-vf', filters.join(','),
       ...outputArgs
     ];
@@ -841,6 +1044,28 @@ async function getScreenCaptureStatus(options = {}) {
     });
   }
 
+  if (IS_WINDOWS) {
+    if (!(await commandExists(FFMPEG_PATH))) {
+      return {
+        ok: false,
+        platform: process.platform,
+        guiAvailable: true,
+        permission: 'unknown',
+        error: 'Windows 屏幕实况需要安装 ffmpeg，并确保 ffmpeg 在 PATH 中或配置 FFMPEG_PATH'
+      };
+    }
+
+    return withCaptureVerification({
+      ok: true,
+      platform: process.platform,
+      guiAvailable: true,
+      webpAvailable: true,
+      transport: 'mpegts-websocket',
+      encoding: 'mpeg1video-mpegts',
+      permission: 'unknown'
+    });
+  }
+
   return {
     ok: false,
     platform: process.platform,
@@ -862,6 +1087,18 @@ async function captureDesktopFrame() {
       } else {
         await execFileAsync('import', ['-window', 'root', framePath], { timeout: 8000 });
       }
+    } else if (IS_WINDOWS) {
+      await execFileAsync(FFMPEG_PATH, [
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-f', 'gdigrab',
+        '-draw_mouse', '1',
+        '-i', process.env.SCREEN_STREAM_INPUT || 'desktop',
+        '-frames:v', '1',
+        '-q:v', '3',
+        '-y',
+        framePath
+      ], { timeout: 8000 });
     } else {
       throw new Error(`unsupported platform: ${process.platform}`);
     }
@@ -960,6 +1197,8 @@ async function handleScreenKeyboard(payload) {
     if (process.platform === 'darwin') {
       const b64 = Buffer.from(text, 'utf8').toString('base64');
       sendToMacDaemon(`type_text ${b64}`);
+    } else if (IS_WINDOWS) {
+      await performWindowsKeyboardAction({ action: 'type_text', text });
     } else {
       await performLinuxKeyboardAction({ action: 'type_text', text });
     }
@@ -970,6 +1209,8 @@ async function handleScreenKeyboard(payload) {
 
   if (process.platform === 'darwin') {
     await performMacKeyboardAction({ action, key, modifiers });
+  } else if (IS_WINDOWS) {
+    await performWindowsKeyboardAction({ action, key, modifiers });
   } else {
     const xdoKey = XDO_KEY[key.toLowerCase()] || key;
     const xdoMods = modifiers.map(m => XDO_KEY[m] || m).filter(Boolean);
@@ -1047,6 +1288,22 @@ JSON.stringify({ x: point.x, y: point.y });
         .filter((parts) => parts.length === 2)
     );
     point = { x: Number(values.X), y: Number(values.Y) };
+  } else if (IS_WINDOWS) {
+    const { stdout } = await execWindowsPowerShell(`
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class NativeMouseState {
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
+}
+"@
+$p = New-Object NativeMouseState+POINT
+[NativeMouseState]::GetCursorPos([ref]$p) | Out-Null
+Write-Output ("{0},{1}" -f $p.X,$p.Y)
+`);
+    const [x, y] = stdout.trim().split(',').map(Number);
+    point = { x, y };
   } else {
     return null;
   }
@@ -1069,6 +1326,11 @@ async function performMouseAction(event) {
 
   if (process.platform === 'linux') {
     await performLinuxMouseAction(event);
+    return;
+  }
+
+  if (IS_WINDOWS) {
+    await performWindowsMouseAction(event);
     return;
   }
 
@@ -1493,6 +1755,173 @@ async function performLinuxKeyboardAction({ action, key, text, modifiers = [] })
   } else if (action === 'key_up') {
     await execFileAsync('xdotool', ['keyup', key || ''], { timeout: 3000 });
   }
+}
+
+function getWindowsPowerShellCommand() {
+  if (/powershell(?:\.exe)?$/i.test(WINDOWS_SHELL) || /pwsh(?:\.exe)?$/i.test(WINDOWS_SHELL)) {
+    return WINDOWS_SHELL;
+  }
+  return process.env.POWERSHELL_PATH || 'powershell.exe';
+}
+
+async function execWindowsPowerShell(script, options = {}) {
+  const shell = getWindowsPowerShellCommand();
+  const args = [
+    '-NoProfile',
+    '-ExecutionPolicy', 'Bypass',
+    '-Command',
+    script
+  ];
+  return execFileAsync(shell, args, { timeout: options.timeout || 3000, windowsHide: true });
+}
+
+function getWindowsMouseFlags(button) {
+  if (button === 'right') {
+    return { down: '0x0008', up: '0x0010' };
+  }
+  if (button === 'middle') {
+    return { down: '0x0020', up: '0x0040' };
+  }
+  return { down: '0x0002', up: '0x0004' };
+}
+
+async function performWindowsMouseAction({ action, x, y, button, dx = 0, dy = 0 }) {
+  const flags = getWindowsMouseFlags(button);
+  const roundedX = Math.round(x);
+  const roundedY = Math.round(y);
+  const roundedDx = Math.round(dx);
+  const roundedDy = Math.round(dy);
+  const script = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class NativeMouse {
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
+}
+"@
+function CurrentPoint {
+  $p = New-Object NativeMouse+POINT
+  [NativeMouse]::GetCursorPos([ref]$p) | Out-Null
+  return $p
+}
+$action = ${windowsPowerShellQuote(action)}
+$x = ${roundedX}
+$y = ${roundedY}
+$dx = ${roundedDx}
+$dy = ${roundedDy}
+$down = [uint32]${flags.down}
+$up = [uint32]${flags.up}
+if ($action -eq 'move_relative') {
+  $p = CurrentPoint
+  [NativeMouse]::SetCursorPos($p.X + $dx, $p.Y + $dy) | Out-Null
+} elseif ($action -eq 'click_current') {
+  [NativeMouse]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+  [NativeMouse]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+} elseif ($action -eq 'down_current') {
+  [NativeMouse]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+} elseif ($action -eq 'up_current') {
+  [NativeMouse]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+} elseif ($action -eq 'move') {
+  [NativeMouse]::SetCursorPos($x, $y) | Out-Null
+} elseif ($action -eq 'down') {
+  [NativeMouse]::SetCursorPos($x, $y) | Out-Null
+  [NativeMouse]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+} elseif ($action -eq 'up') {
+  [NativeMouse]::SetCursorPos($x, $y) | Out-Null
+  [NativeMouse]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+} elseif ($action -eq 'click') {
+  [NativeMouse]::SetCursorPos($x, $y) | Out-Null
+  [NativeMouse]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+  [NativeMouse]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+} elseif ($action -eq 'scroll' -or $action -eq 'scroll_current') {
+  if ($action -eq 'scroll') { [NativeMouse]::SetCursorPos($x, $y) | Out-Null }
+  if ($dy -ne 0) { [NativeMouse]::mouse_event([uint32]0x0800, 0, 0, [int](-$dy), [UIntPtr]::Zero) }
+  if ($dx -ne 0) { [NativeMouse]::mouse_event([uint32]0x1000, 0, 0, [int]($dx), [UIntPtr]::Zero) }
+}
+`;
+
+  try {
+    await execWindowsPowerShell(script);
+  } catch (error) {
+    const detail = error.stderr || error.stdout || error.message;
+    throw new Error(`Windows 鼠标控制失败: ${detail}`);
+  }
+}
+
+function escapeWindowsSendKeysText(text) {
+  return String(text).replace(/[+^%~(){}\[\]]/g, '{$&}');
+}
+
+function getWindowsSendKeyName(key) {
+  const map = {
+    escape: '{ESC}',
+    esc: '{ESC}',
+    tab: '{TAB}',
+    enter: '{ENTER}',
+    space: ' ',
+    backspace: '{BACKSPACE}',
+    delete: '{DELETE}',
+    up: '{UP}',
+    down: '{DOWN}',
+    left: '{LEFT}',
+    right: '{RIGHT}',
+    insert: '{INSERT}',
+    home: '{HOME}',
+    end: '{END}',
+    pageup: '{PGUP}',
+    pagedown: '{PGDN}',
+    f1: '{F1}',
+    f2: '{F2}',
+    f3: '{F3}',
+    f4: '{F4}',
+    f5: '{F5}',
+    f6: '{F6}',
+    f7: '{F7}',
+    f8: '{F8}',
+    f9: '{F9}',
+    f10: '{F10}',
+    f11: '{F11}',
+    f12: '{F12}'
+  };
+  const normalized = String(key || '').toLowerCase();
+  return map[normalized] || escapeWindowsSendKeysText(key);
+}
+
+function getWindowsSendKeysModifierPrefix(modifiers = []) {
+  return normalizeKeyboardModifiers(modifiers)
+    .map((modifier) => {
+      if (modifier === 'ctrl') return '^';
+      if (modifier === 'shift') return '+';
+      if (modifier === 'alt') return '%';
+      return '';
+    })
+    .join('');
+}
+
+async function performWindowsKeyboardAction({ action, key, text, modifiers = [] }) {
+  if (action === 'type_text') {
+    const b64 = Buffer.from(text || '', 'utf8').toString('base64');
+    await execWindowsPowerShell(`
+$text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(${windowsPowerShellQuote(b64)}))
+Set-Clipboard -Value $text
+$ws = New-Object -ComObject WScript.Shell
+$ws.SendKeys('^v')
+`, { timeout: 5000 });
+    return;
+  }
+
+  if (action !== 'key_press') {
+    return;
+  }
+
+  const sendKey = `${getWindowsSendKeysModifierPrefix(modifiers)}${getWindowsSendKeyName(key)}`;
+  await execWindowsPowerShell(`
+$ws = New-Object -ComObject WScript.Shell
+$ws.SendKeys(${windowsPowerShellQuote(sendKey)})
+`);
 }
 
 function normalizeKeyboardModifiers(modifiers = []) {
@@ -2643,7 +3072,11 @@ async function handleCloseSessionRequest(session, payload = {}) {
     await replaceSessionAttachment(session, nextSessionName);
   }
 
-  await runTmux(`kill-session -t ${shellQuote(targetSessionName)}`);
+  if (IS_WINDOWS) {
+    killWindowsTerminalSession(targetSessionName);
+  } else {
+    await runTmux(`kill-session -t ${shellQuote(targetSessionName)}`);
+  }
 
   if (currentTmuxSession === targetSessionName) {
     currentTmuxSession = nextSessionName;
@@ -2659,7 +3092,7 @@ async function handleCloseSessionRequest(session, payload = {}) {
   );
   await sendTmuxSessionList(session.ws, nextSessionName);
 
-  console.log(`[-] Closed tmux session: ${targetSessionName}`);
+  console.log(`[-] Closed ${TERMINAL_BACKEND} session: ${targetSessionName}`);
 }
 
 const httpServer = createServer((req, res) => {
@@ -2668,7 +3101,7 @@ const httpServer = createServer((req, res) => {
   const reqToken = reqUrl.searchParams.get('token');
 
   if (pathname === '/health') {
-    const health = { ok: true, tmuxSession: currentTmuxSession };
+    const health = { ok: true, terminalBackend: TERMINAL_BACKEND, tmuxSession: currentTmuxSession };
     if (PROXY_ENABLE && proxyClient) {
       health.proxy = proxyClient.getStatus();
     } else if (PROXY_ENABLE) {
@@ -2940,6 +3373,11 @@ wss.on('connection', async (ws, req) => {
           break;
 
         case 'get_cwd': {
+          if (IS_WINDOWS) {
+            ws.send(JSON.stringify({ type: 'cwd_response', path: TMUX_SESSION_PATH }));
+            break;
+          }
+
           try {
             const { stdout } = await runTmux(
               `display-message -p -t ${shellQuote(session.tmuxSession)} '#{pane_current_path}'`
@@ -2967,6 +3405,11 @@ wss.on('connection', async (ws, req) => {
           break;
 
         case 'recover_screen': {
+          if (IS_WINDOWS) {
+            ws.send(JSON.stringify({ type: 'screen_recovered' }));
+            break;
+          }
+
           try {
             const { stdout } = await runTmux(
               `capture-pane -e -p -t ${shellQuote(session.tmuxSession)}`
@@ -3015,7 +3458,7 @@ wss.on('connection', async (ws, req) => {
     closeSession(sessionId);
   });
 
-  ws.send(JSON.stringify({ type: 'connected', sessionId, tmux: session.tmuxSession }));
+  ws.send(JSON.stringify({ type: 'connected', sessionId, tmux: session.tmuxSession, terminalBackend: TERMINAL_BACKEND }));
   sendTmuxSessionList(ws, session.tmuxSession).catch((error) => {
     console.error('[ERR] 发送 tmux 会话列表失败:', error.message);
   });

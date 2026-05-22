@@ -34,7 +34,8 @@
     ],
     "outputPath": "dist",
     "targets": [
-      "node18-macos-arm64"
+      "node18-macos-arm64",
+      "node18-win-x64"
     ]
   }
 }

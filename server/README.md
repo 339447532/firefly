@@ -1,11 +1,11 @@
 # Firefly Gateway
 
-一个基于 Node.js 的轻量终端网关，用浏览器页面连接本机 `tmux` 会话，并通过 WebSocket 转发终端输入输出。
+一个基于 Node.js 的轻量终端网关，用浏览器页面连接本机终端会话，并通过 WebSocket 转发终端输入输出。
 
 它适合下面这类场景：
 
 - 在浏览器中访问本机终端
-- 将现有 `tmux` session 暴露成网页终端
+- 将现有 `tmux` session 或 Windows PTY 会话暴露成网页终端
 - 在移动端 WebView 或嵌入式页面中承载终端
 - 通过单个可执行文件部署一个终端网关
 
@@ -13,17 +13,18 @@
 
 - 提供 HTTP 页面入口：`/terminal?token=...`
 - 提供 WebSocket 终端连接
-- 自动连接现有 `tmux` session，或按需创建新 session
+- macOS/Linux 自动连接现有 `tmux` session，Windows 使用持久 `node-pty` PowerShell/CMD 会话
 - 支持 pane 列表、分屏、切换、关闭、滚动
 - 支持恢复当前屏幕内容，减少重连后的空白期
 - 支持将 base64 文件内容写入服务端临时目录，并把文件路径回填到终端
 - 支持识别部分 TUI 提示并回传给上层容器
-- 支持通过 `pkg` 打包为 macOS 可执行文件
+- 支持远程屏幕实况和鼠标键盘控制（macOS、Linux X11、Windows 桌面）
+- 支持通过 `pkg` 打包为 macOS 和 Windows 可执行文件
 
 ## 项目结构
 
-- `server.js`：服务端入口，负责 HTTP、WebSocket、PTY、tmux、打包兼容
-- `lib/tmux-manager.js`：tmux pane 和滚动控制
+- `server.js`：服务端入口，负责 HTTP、WebSocket、PTY、tmux/Windows PTY、屏幕实况、打包兼容
+- `lib/tmux-manager.js`：tmux pane 和滚动控制（Windows 下为兼容空实现）
 - `lib/tui-parser.js`：终端输出中的简单 TUI 提示识别
 - `public/index.html`：终端页面
 - `public/terminal-client.js`：浏览器端 xterm.js 客户端
@@ -32,9 +33,10 @@
 
 ## 运行要求
 
-- macOS
+- macOS、Linux 或 Windows 10/11
 - Node.js 18+
-- 已安装 `tmux`
+- macOS/Linux 需要安装 `tmux`
+- 屏幕实况需要安装 `ffmpeg`；Linux 鼠标键盘控制还需要 `xdotool`
 
 默认 `tmux` 路径是：
 
@@ -42,7 +44,7 @@
 /opt/homebrew/bin/tmux
 ```
 
-如果你的环境不同，请通过 `TMUX_PATH` 覆盖。
+如果你的环境不同，请通过 `TMUX_PATH` 覆盖。Windows 不需要 `tmux`，默认启动 `powershell.exe -NoLogo`，可用 `WINDOWS_SHELL` 和 `WINDOWS_SHELL_ARGS` 覆盖。
 
 ## 安装依赖
 
@@ -57,6 +59,14 @@ npm install
 cd /Users/zhanqi/Desktop/firefly/server
 npm start
 ```
+
+Windows 可以直接双击或在 PowerShell/CMD 中运行：
+
+```bat
+scripts\start-windows.bat
+```
+
+该脚本会通过 `winget` 自动安装 Node.js LTS 和 FFmpeg，确认 FFmpeg 支持 `gdigrab`，安装 server 的 npm 依赖，然后启动网关。
 
 启动后默认监听：
 
@@ -81,16 +91,19 @@ http://127.0.0.1:8080/health
 服务启动时会执行以下逻辑：
 
 1. 创建运行时上传目录
-2. 检查当前配置的 `tmux` session 是否存在
+2. macOS/Linux 检查当前配置的 `tmux` session 是否存在
 3. 若不存在，则尝试复用第一个已存在的 `tmux` session
 4. 若仍不存在，则创建一个新的默认 session
-5. 对目标 session 设置 4 行空白 `status` 区，给终端内容留出空间
+5. Windows 创建或复用同名持久 PTY 会话
+6. macOS/Linux 对目标 session 设置 4 行空白 `status` 区，给终端内容留出空间
 
 每个 WebSocket 连接都会创建一个新的 PTY，并执行：
 
 ```bash
 tmux attach -t <session-name>
 ```
+
+Windows 下不会执行 `tmux attach`。服务端会为每个命名控制台维护一个共享 PTY 进程，多个客户端连接同一控制台时会复用同一个后端 shell。
 
 ## 环境变量
 
@@ -99,6 +112,8 @@ tmux attach -t <session-name>
 - `TMUX_PATH`：`tmux` 可执行文件路径，默认 `/opt/homebrew/bin/tmux`
 - `TMUX_SESSION_PATH`：创建新 session 时的工作目录，默认当前用户家目录
 - `TMUX_SESSION`：默认连接的 session 名称，默认 `mobile-dev`
+- `WINDOWS_SHELL`：Windows 后端 shell，默认 `powershell.exe` 或 `ComSpec`
+- `WINDOWS_SHELL_ARGS`：Windows shell 参数，默认 PowerShell/Pwsh 使用 `-NoLogo`
 - `NODE_PTY_SPAWN_HELPER`：通常由程序自动设置，无需手动指定
 - `FFMPEG_PATH`：`ffmpeg` 可执行文件路径，默认 `ffmpeg`
 - `SCREEN_STREAM_FPS`：屏幕 MPEG-TS 推流帧率，默认 `24`，会对齐到 `24/25/30`
@@ -112,6 +127,8 @@ tmux attach -t <session-name>
 - `SCREEN_STREAM_DROP_DUPLICATE_FRAMES`：启用静止画面去重，默认 `false`；设为 `true` 后重复帧会被丢弃以节省带宽
 - `SCREEN_STREAM_DEDUP_FILTER`：去重滤镜参数，默认 `mpdecimate=hi=768:lo=320:frac=0.33`
 - `SCREEN_STREAM_MAX_BUFFERED_BYTES`：WebSocket 待发送队列超过该值时丢弃旧流数据，默认 `524288`
+
+Windows 屏幕实况使用 FFmpeg `gdigrab`，默认 `SCREEN_STREAM_INPUT=desktop`。如果 `ffmpeg` 不在 PATH 中，请配置 `FFMPEG_PATH=C:\path\to\ffmpeg.exe`。
 
 建议至少显式配置：
 
@@ -151,7 +168,7 @@ ws://127.0.0.1:8080/?token=你的WS_TOKEN
 连接建立后，服务端会先发送：
 
 ```json
-{ "type": "connected", "sessionId": "...", "tmux": "mobile-dev" }
+{ "type": "connected", "sessionId": "...", "tmux": "mobile-dev", "terminalBackend": "tmux" }
 ```
 
 ## 消息协议
@@ -164,7 +181,7 @@ ws://127.0.0.1:8080/?token=你的WS_TOKEN
 - `resize`：同步终端尺寸
 - 二进制消息：按原始终端输入写入 PTY
 - `ping`：返回 `pong`
-- `recover_screen`：补发当前 tmux pane 已有内容
+- `recover_screen`：macOS/Linux 补发当前 tmux pane 已有内容；Windows 下当前为确认恢复完成
 
 示例：
 

@@ -181,7 +181,7 @@ export default function TerminalScreen() {
 
     Alert.alert(
       '关闭控制台',
-      `确定要彻底关闭 ${sessionName} 吗？这会结束对应的 tmux 会话。`,
+      `确定要彻底关闭 ${sessionName} 吗？这会结束对应的远程终端会话。`,
       [
         { text: '取消', style: 'cancel' },
         {
@@ -353,7 +353,7 @@ export default function TerminalScreen() {
   const handleNewSession = useCallback(() => {
     Alert.alert(
       '新建会话',
-      '确定要创建新的tmux会话吗？',
+      '确定要创建新的远程终端会话吗？',
       [
         { text: '取消', style: 'cancel' },
         {

@@ -1,6 +1,8 @@
 # Firefly
 
-Firefly 是一个移动端远程终端控制方案：React Native App 通过 WebView 承载 xterm.js，连接 Node.js WebSocket 网关；网关使用 `node-pty` 附着到 `tmux`，让手机可以实时操控 Mac/服务器上的终端会话。
+Firefly 是一个移动端远程终端控制方案：React Native App 通过 WebView 承载 xterm.js，连接 Node.js WebSocket 网关；网关使用 `node-pty` 连接本机终端会话，让手机可以实时操控 Mac/Linux/Windows 上的终端。
+
+macOS/Linux 下服务端会附着到 `tmux` session；Windows 下不依赖 `tmux`，会使用持久 `node-pty` PowerShell/CMD 会话。
 
 项目同时集成了可选的 proxy https://github.com/339447532/qiproxy 客户端，可将本机内网服务暴露到公网代理服务器。
 
@@ -14,7 +16,7 @@ https://github.com/user-attachments/assets/50cd2d14-f25d-447f-80ef-73fb3116f581
 ```text
 firefly/
 ├── server/                 # Node.js WebSocket 网关 + lanproxy 客户端
-│   ├── server.js           # HTTP、WebSocket、PTY、tmux、代理集成入口
+│   ├── server.js           # HTTP、WebSocket、PTY、tmux/Windows PTY、屏幕实况、代理集成入口
 │   ├── lib/
 │   │   ├── tmux-manager.js # tmux pane / 滚动 / session 管理
 │   │   ├── tui-parser.js   # TUI 提示解析
@@ -24,36 +26,37 @@ firefly/
 ├── mobile/                 # React Native App (Android / iOS)
 │   └── src/components/TerminalScreen.jsx # 主要移动端 UI 和 WebView 宿主
 ├── proxy-client/           # 独立 lanproxy 客户端源码参考
-└── scripts/                # 辅助脚本
+└── scripts/                # 辅助脚本，包含 Windows 一键启动脚本
 ```
 
 ## 功能特性
 
 ### 服务端
 
-- **WebSocket 终端网关**：将移动端输入输出转发到 `tmux attach` 后的 PTY。
-- **多控制台支持**：支持列出、新建、切换和彻底关闭多个 `tmux session`。
-- **tmux pane 管理**：支持 pane 列表、横/竖分屏、切换、关闭。
-- **tmux 滚动控制**：支持上翻、下翻、到顶部、到底部。
+- **WebSocket 终端网关**：将移动端输入输出转发到服务端 PTY；macOS/Linux 使用 `tmux attach`，Windows 使用持久 PowerShell/CMD PTY。
+- **多控制台支持**：支持列出、新建、切换和彻底关闭多个远程终端会话。
+- **tmux pane 管理**：macOS/Linux 支持 pane 列表、横/竖分屏、切换、关闭；Windows 下该类 tmux 操作为兼容空实现。
+- **tmux 滚动控制**：macOS/Linux 支持上翻、下翻、到顶部、到底部。
 - **屏幕恢复**：连接或重连后可通过 `recover_screen` 捕获当前 pane 内容，减少空白屏。
 - **文件上传**：接收移动端 base64 文件，写入服务端 `uploads/`，并把路径回填到终端。
 - **目录浏览 API**：支持获取当前工作目录和列出目录，供移动端文件浏览器使用。
 - **TUI 提示解析**：识别部分终端交互提示，并通过结构化消息回传移动端。
-- **健康检查**：`/health` 返回网关、当前 tmux、代理状态。
+- **健康检查**：`/health` 返回网关、当前终端后端、当前会话、代理状态。
 - **会话列表 HTTP API**：`/api/tmux/sessions` 返回可切换控制台列表，移动端弹窗优先使用它，避免 WebSocket 未 ready 时列表为空。
 - **屏幕实况**：提供独立的 `/screen` 页面，实时查看并控制 server 机器的 GUI 桌面。
 - **MPEG-TS 低延迟推流**：屏幕实况使用 `ffmpeg` 采集桌面并编码为 MPEG1/MPEG-TS，通过 `/screen-stream` WebSocket 推送到 JSMpeg 播放器，不占用终端 WebSocket。
-- **远程鼠标键盘控制**：屏幕实况页提供鼠标摇杆、左右键、滚轮和屏幕键盘；macOS 使用辅助功能事件，Linux 使用 `xdotool`。
+- **远程鼠标键盘控制**：屏幕实况页提供鼠标摇杆、左右键、滚轮和屏幕键盘；macOS 使用辅助功能事件，Linux 使用 `xdotool`，Windows 使用 PowerShell 调用 `user32.dll` / `WScript.Shell`。
 - **GUI 与权限检测**：`/api/screen/status` 检测 server 是否有 GUI 桌面、屏幕录制权限是否可用，并返回屏幕实况状态。
 - **macOS 权限入口**：`/api/screen/open-permissions` 可从手机端触发打开 server 上的“屏幕录制”系统设置页。
 - **内网穿透**：可选启动 lanproxy 客户端，支持 SSL、断线重连、通道管理。
-- **pkg 打包**：服务端可打包为 macOS 独立可执行文件。
+- **Windows 一键启动**：`scripts/start-windows.bat` 可通过 `winget` 安装 Node.js LTS 和 FFmpeg，确认 `gdigrab` 可用后启动 server。
+- **pkg 打包**：服务端可打包为 macOS 和 Windows 独立可执行文件。
 
 ### 移动端 App
 
 - **终端 WebView**：内嵌 xterm.js 页面，支持自动适配终端尺寸、断线重连、屏幕恢复。
 - **控制台切换器**：状态栏显示当前控制台，弹窗中可刷新列表、切换控制台、新建控制台。
-- **彻底关闭控制台**：控制台列表中可关闭指定 `tmux session`；关闭当前控制台时会自动切换到其它可用控制台，必要时创建替代会话。
+- **彻底关闭控制台**：控制台列表中可关闭指定远程终端会话；关闭当前控制台时会自动切换到其它可用控制台，必要时创建替代会话。
 - **连接配置**：App 内可配置服务器地址、Token、终端字体大小，并持久化到本地。
 - **自定义命令**：支持保存、编辑、排序、删除和一键执行常用命令。
 - **文件上传**：Android 支持文档上传；iOS 支持文件和相册上传。
@@ -74,6 +77,14 @@ cd server
 npm install
 node server.js
 ```
+
+Windows 可直接运行：
+
+```bat
+scripts\start-windows.bat
+```
+
+该脚本会自动检查/安装 Node.js LTS 和 FFmpeg，并确认 Windows 屏幕采集设备 `gdigrab` 可用。
 
 启动后默认监听：
 
@@ -131,17 +142,17 @@ Node >= 22.11.0。
 
 点击状态栏的当前控制台名称或 `控制台` 按钮打开控制台弹窗：
 
-- `刷新列表`：重新从服务端读取 tmux session 列表
+- `刷新列表`：重新从服务端读取远程终端会话列表
 - 点击控制台条目：切换当前终端到该控制台
-- `新建控制台`：创建新的 tmux session 并自动切换过去
-- `关闭`：彻底关闭对应 tmux session
+- `新建控制台`：创建新的远程终端会话并自动切换过去
+- `关闭`：彻底关闭对应远程终端会话
 
 说明：
 
 - 控制台列表来自 `GET /api/tmux/sessions`，同时保留 WebSocket 消息作为兜底。
 - 控制台条目采用无背景列表样式，当前控制台通过绿点和 `当前` 文本标识。
 - App 会记住上次使用的控制台，下次连接后自动尝试切回。
-- 如果关闭的是当前控制台，服务端会先切换到另一个可用控制台；如果没有其它控制台，会创建一个替代 session，避免连接直接断开。
+- 如果关闭的是当前控制台，服务端会先切换到另一个可用控制台；如果没有其它控制台，会创建一个替代会话，避免连接直接断开。
 
 ### 屏幕实况
 
@@ -152,7 +163,7 @@ Node >= 22.11.0。
 - WebView 中使用 JSMpeg 播放 MPEG1 视频流，支持双指缩放和拖动画面。
 - 鼠标和键盘控制走独立 WebSocket `/screen-ws`：支持屏幕点击、右键、滚轮、鼠标摇杆和屏幕键盘。
 - macOS 首次使用需要给运行 server 的终端或应用授予“屏幕录制”权限；授权后通常需要重启 Firefly server。
-- 如果需要从手机控制鼠标键盘，macOS 还需要授予“辅助功能”权限；Linux 需要安装 `xdotool`。
+- 如果需要从手机控制鼠标键盘，macOS 还需要授予“辅助功能”权限；Linux 需要安装 `xdotool`；Windows 需要在已登录的桌面会话中运行 server。
 
 如果打开后提示权限或 GUI 不可用，可先访问：
 
@@ -207,6 +218,8 @@ SCREEN_STREAM_DROP_DUPLICATE_FRAMES=true
 | `TMUX_SESSION_PATH` | `$HOME` | 新建 tmux session 的工作目录 |
 | `TMUX_SESSION` | `mobile-dev` | 默认 tmux session 名称 |
 | `SERVER_TMUX_SESSION` | `firefly-server` | 服务端自身运行在 tmux 中时的保留 session 名，列表中会过滤它 |
+| `WINDOWS_SHELL` | `powershell.exe` / `ComSpec` | Windows 后端 shell |
+| `WINDOWS_SHELL_ARGS` | `-NoLogo` | Windows shell 参数 |
 
 ### 屏幕实况配置
 
@@ -223,13 +236,16 @@ SCREEN_STREAM_DROP_DUPLICATE_FRAMES=true
 | `SCREEN_STREAM_MUXDELAY` | `0` | MPEG-TS 封装延迟 |
 | `SCREEN_STREAM_DROP_DUPLICATE_FRAMES` | `false` | 是否丢弃静止画面重复帧以节省带宽 |
 | `SCREEN_STREAM_DEDUP_FILTER` | `mpdecimate=hi=768:lo=320:frac=0.33` | 重复帧过滤参数 |
-| `SCREEN_STREAM_INPUT` | macOS: `Capture screen 0:none`; Linux: 自动跟随 `DISPLAY` | ffmpeg 屏幕采集输入；Linux 下如未设置，自动使用 `DISPLAY` 环境变量，无需手动指定 |
+| `SCREEN_STREAM_INPUT` | macOS: `Capture screen 0:none`; Linux: 自动跟随 `DISPLAY`; Windows: `desktop` | ffmpeg 屏幕采集输入；Linux 下如未设置，自动使用 `DISPLAY` 环境变量，无需手动指定 |
 | `SCREEN_STREAM_MAX_BUFFERED_BYTES` | `524288` | WebSocket 待发送队列超过该值时丢弃旧流数据 |
+
+Windows 屏幕实况使用 FFmpeg `gdigrab`。如果 `ffmpeg.exe` 不在 PATH 中，可以配置 `FFMPEG_PATH=C:\ffmpeg\bin\ffmpeg.exe`。
 
 说明：
 
 - macOS 使用 ffmpeg `avfoundation` 采集桌面，需要“屏幕录制”权限；远程控制鼠标键盘还需要“辅助功能”权限。
 - Linux 使用 ffmpeg `x11grab` 采集桌面，鼠标键盘控制需要安装 `xdotool`。
+- Windows 使用 ffmpeg `gdigrab` 采集已登录桌面，鼠标键盘控制通过 PowerShell 调用系统 API。
 - **Linux 自动检测**：server 启动 ffmpeg 时会自动补全 `DISPLAY` 和 `XAUTHORITY` 环境变量。如果当前进程没有 `DISPLAY`，默认 fallback 到 `:0`，并自动搜索 `~/.Xauthority`、`/run/user/1000/gdm/Xauthority` 等常见路径。ffmpeg 的输入设备也会自动跟随检测到的 `DISPLAY`，无需在 `.env` 中硬编码 `SCREEN_STREAM_INPUT`。
 - 推流编码为 MPEG1/MPEG-TS，并由 `server/public/vendor/jsmpeg-player.umd.min.js` 在浏览器中播放。
 
@@ -364,7 +380,7 @@ ws://<server-ip>:8080/screen-ws?token=<WS_TOKEN>
 连接成功后服务端会发送：
 
 ```json
-{ "type": "connected", "sessionId": "...", "tmux": "mobile-dev" }
+{ "type": "connected", "sessionId": "...", "tmux": "mobile-dev", "terminalBackend": "tmux" }
 ```
 
 ### 支持的消息类型
@@ -381,10 +397,10 @@ ws://<server-ip>:8080/screen-ws?token=<WS_TOKEN>
 | `get_cwd` | 获取当前 pane 工作目录 |
 | `list_directory` | 列出目录内容 |
 | `recover_screen` | 捕获并恢复当前屏幕内容 |
-| `new_session` | 直接创建新 tmux session |
-| `list_sessions` | 直接列出 tmux sessions |
-| `switch_session` | 直接切换 tmux session |
-| `close_session` | 直接关闭 tmux session |
+| `new_session` | 直接创建新远程终端会话 |
+| `list_sessions` | 直接列出远程终端会话 |
+| `switch_session` | 直接切换远程终端会话 |
+| `close_session` | 直接关闭远程终端会话 |
 | `ping` | 心跳检测 |
 
 ### tmux_ctrl action

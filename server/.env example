@@ -40,3 +40,5 @@ SCREEN_STREAM_INPUT=Capture screen 0:none
 # 如果 ffmpeg 不在 PATH 中，Windows 可配置绝对路径
 #FFMPEG_PATH=C:\ffmpeg\bin\ffmpeg.exe
 SCREEN_STREAM_MAX_BUFFERED_BYTES=524288
+SCREEN_STREAM_DROP_DUPLICATE_FRAMES=true
+SCREEN_STREAM_DEDUP_FILTER=mpdecimate=hi=768:lo=320:frac=0.33

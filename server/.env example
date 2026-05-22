@@ -5,6 +5,9 @@ TMUX_PATH=/opt/homebrew/bin/tmux
 #linux 环境
 #TMUX_PATH=/usr/bin/tmux
 TMUX_SESSION_PATH=/Users/zhanqi
+# Windows 环境不需要 tmux；默认使用 powershell.exe -NoLogo
+#WINDOWS_SHELL=powershell.exe
+#WINDOWS_SHELL_ARGS=-NoLogo
 
 # 内网穿透 (lanproxy client) - 默认关闭，设置 PROXY_ENABLE=true 启用
 PROXY_ENABLE=true
@@ -32,4 +35,8 @@ SCREEN_STREAM_DEDUP_FILTER=mpdecimate=hi=768:lo=320:frac=0.33
 SCREEN_STREAM_INPUT=Capture screen 0:none
 # Linux 屏幕采集输入（x11grab 格式，默认 :0.0）
 #SCREEN_STREAM_INPUT=:0.0
+# Windows 屏幕采集输入（gdigrab 格式，默认 desktop）
+#SCREEN_STREAM_INPUT=desktop
+# 如果 ffmpeg 不在 PATH 中，Windows 可配置绝对路径
+#FFMPEG_PATH=C:\ffmpeg\bin\ffmpeg.exe
 SCREEN_STREAM_MAX_BUFFERED_BYTES=524288
